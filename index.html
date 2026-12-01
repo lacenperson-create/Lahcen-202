@@ -2373,54 +2373,152 @@
       showToast("تم تحميل قالب Excel فارغ. املأه بمعطياتك ثم ارفعه هنا.", "info");
     }
 
+    // ---------- استيراد لوائح مسار (يدعم القالب الرسمي والقالب البسيط) ----------
+    function normalizeHeader(h) {
+      return String(h || '')
+        .replace(/[\u200e\u200f\ufeff\u00a0]/g, ' ')
+        .replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+        .replace(/\s+/g, ' ').replace(/[:：]/g, '').trim().toLowerCase();
+    }
+
+    function cellText(v) {
+      return String(v ?? '').replace(/[\u200e\u200f\ufeff\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    // يبحث عن عمود بأحد الأسماء المرشحة داخل صف العناوين
+    function findColumn(headerRow, candidates) {
+      const norm = headerRow.map(normalizeHeader);
+      for (const cand of candidates) {
+        const idx = norm.indexOf(normalizeHeader(cand));
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    }
+
+    // يقرأ بيانات الترويسة (الأكاديمية، المؤسسة، القسم...) من الخلية المجاورة للتسمية
+    function readMetaLabels(rows, headerIndex) {
+      const meta = {};
+      const labels = {
+        academy: ["الأكاديمية"],
+        directorate: ["المديرية الإقليمية", "المديرية"],
+        institution: ["المؤسسة"],
+        schoolYear: ["السنة الدراسية"],
+        level: ["المستوى"],
+        className: ["القسم"]
+      };
+      for (let r = 0; r < headerIndex; r++) {
+        const row = rows[r] || [];
+        row.forEach((cell, c) => {
+          const label = normalizeHeader(cell);
+          for (const [key, names] of Object.entries(labels)) {
+            if (meta[key]) continue;
+            if (names.some(n => normalizeHeader(n) === label)) {
+              // القيمة هي أقرب خلية غير فارغة في نفس السطر (يميناً أو يساراً)
+              for (let d = 1; d < row.length; d++) {
+                const left = cellText(row[c - d]);
+                const right = cellText(row[c + d]);
+                const val = left || right;
+                if (val && !labels.level.includes(val) && normalizeHeader(val) !== normalizeHeader(cell)) {
+                  meta[key] = val; break;
+                }
+                if (val) break;
+              }
+            }
+          }
+        });
+      }
+      return meta;
+    }
+
     function handleMassarExcelUpload(event) {
-      const file = event.target.files[0];
+      const input = event.target;
+      const file = input.files && input.files[0];
       if (!file) return;
 
+      if (typeof XLSX === 'undefined') {
+        showToast("مكتبة قراءة Excel لم تُحمَّل. تحقق من اتصال الإنترنت ثم أعد تحميل الصفحة.", "error");
+        input.value = '';
+        return;
+      }
+
       const reader = new FileReader();
+      reader.onerror = () => showToast("تعذر قراءة الملف من الجهاز.", "error");
       reader.onload = function (e) {
         try {
-          const data = new Uint8Array(e.target.result);
-          const workbook = XLSX.read(data, { type: 'array' });
-          const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-          const jsonRows = XLSX.utils.sheet_to_json(firstSheet);
+          const workbook = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
+          const sheet = workbook.Sheets[workbook.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', blankrows: false });
 
-          let addedCount = 0;
-          jsonRows.forEach((row, index) => {
-            const massar = String(row["رمز مسار"] || row["رقم مسار"] || row["Code Massar"] || row["Massar"] || `M-${Date.now()}-${index}`).trim();
-            const name = String(row["النسب والاسم"] || row["الاسم الكامل"] || row["Nom et Prénom"] || row["Nom"] || "").trim();
-            const className = String(row["القسم"] || row["Classe"] || "قسم غير محدد").trim();
-            const level = String(row["المستوى"] || row["Niveau"] || "غير محدد").trim();
-            const guardianName = String(row["ولي الأمر"] || row["Tuteur"] || "ولي أمر التلميذ").trim();
-            const phone = String(row["الهاتف"] || row["Téléphone"] || "").trim();
+          // 1) البحث عن صف العناوين: الصف الذي يحتوي على عمود الاسم
+          const headerIndex = rows.findIndex(r => findColumn(r, ["النسب والاسم", "النسب", "الاسم الكامل", "الاسم", "Nom et Prénom", "Nom"]) !== -1
+                                              || findColumn(r, ["الإسم"]) !== -1);
+          if (headerIndex === -1) {
+            showToast("لم أجد صف العناوين. تأكد أن الملف يحتوي على عمود \"النسب\" أو \"النسب والاسم\".", "error");
+            return;
+          }
+          const header = rows[headerIndex].map(cellText);
 
-            if (name && !appState.students.some(s => s.massar === massar)) {
-              appState.students.push({
-                id: Date.now() + index,
-                name,
-                massar,
-                level,
-                className,
-                status: "present",
-                excusedHours: 0,
-                unexcusedHours: 0,
-                behaviorScore: 100,
-                guardianName,
-                phone
-              });
-              if (!appState.allClasses.some(c => c.name === className)) {
-                appState.allClasses.push({ name: className, level, room: "قاعة 01" });
-              }
-              addedCount++;
+          // 2) أعمدة البيانات
+          const colCode = findColumn(header, ["رمز مسار", "رقم مسار", "الرمز", "Code Massar", "Massar"]);
+          const colNasab = findColumn(header, ["النسب", "النسب والاسم", "الاسم الكامل", "Nom et Prénom", "Nom"]);
+          const colIsm = findColumn(header, ["الإسم", "الاسم"]);
+          const colClass = findColumn(header, ["القسم", "Classe"]);
+          const colLevel = findColumn(header, ["المستوى", "المستوى الدراسي", "Niveau"]);
+          const colGuardian = findColumn(header, ["ولي الأمر", "اسم ولي الأمر", "Tuteur"]);
+          const colPhone = findColumn(header, ["الهاتف", "هاتف ولي الأمر", "Téléphone", "Telephone"]);
+
+          // 3) معلومات الترويسة (تُستعمل إن لم يكن للقسم/المستوى عمود خاص)
+          const meta = readMetaLabels(rows, headerIndex);
+
+          let addedCount = 0, skippedDuplicate = 0;
+          rows.slice(headerIndex + 1).forEach((row, i) => {
+            const get = (c) => (c === -1 ? '' : cellText(row[c]));
+            const nasab = get(colNasab);
+            const ism = get(colIsm);
+            const name = [nasab, ism !== nasab ? ism : ''].filter(Boolean).join(' ').trim();
+            if (!name) return;
+
+            const massar = get(colCode) || `M-${Date.now()}-${i}`;
+            if (appState.students.some(s => s.massar === massar)) { skippedDuplicate++; return; }
+
+            const className = get(colClass) || meta.className || "قسم غير محدد";
+            const level = get(colLevel) || meta.level || "غير محدد";
+            const guardianName = get(colGuardian) || "ولي أمر التلميذ";
+            const phone = get(colPhone);
+
+            appState.students.push({
+              id: Date.now() + i,
+              name, massar, level, className,
+              status: "present", excusedHours: 0, unexcusedHours: 0, behaviorScore: 100,
+              guardianName, phone
+            });
+            if (!appState.allClasses.some(c => c.name === className)) {
+              appState.allClasses.push({ name: className, level, room: "قاعة 01" });
             }
+            addedCount++;
           });
 
-          event.target.value = '';
+          // 4) تعبئة معلومات المؤسسة إن كانت فارغة
+          const s = appState.settings;
+          if (!s.academy && meta.academy) s.academy = meta.academy;
+          if (!s.directorate && meta.directorate) s.directorate = meta.directorate;
+          if (!s.schoolName && meta.institution) s.schoolName = meta.institution;
+          if (meta.schoolYear && /^\d{4}\/\d{4}$/.test(meta.schoolYear)) s.schoolYear = meta.schoolYear;
+
           saveState();
           refreshAllUI();
-          showToast(`تم استيراد ${addedCount} تلميذ(ة) من ملف Excel بنجاح.`, "success");
+
+          if (addedCount === 0) {
+            showToast("لم يُستورد أي تلميذ. لم أجد صفوف بيانات تحت صف العناوين.", "error");
+          } else {
+            const extra = skippedDuplicate ? ` (تم تجاهل ${skippedDuplicate} مكرر)` : '';
+            showToast(`تم استيراد ${addedCount} تلميذ(ة) من ملف مسار بنجاح${extra}.`, "success");
+          }
         } catch (err) {
+          console.error(err);
           showToast("تعذر قراءة الملف. تأكد من أنه بصيغة Excel صحيحة.", "error");
+        } finally {
+          input.value = '';
         }
       };
       reader.readAsArrayBuffer(file);
